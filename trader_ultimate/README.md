@@ -23,3 +23,19 @@ trader_ultimate/
 │   ├── __init__.py
 │   └── ppo_agent.py          # PPO online para timing y sizing live
 └── main.py                   # Entry point: train → signal → portfolio → dashboard
+
+# 1. Instalar dependencias
+pip install -r requirements.txt
+
+# Instalar PyTorch con CUDA (ajusta la versión cu121 a tu CUDA):
+pip install torch --index-url https://download.pytorch.org/whl/cu121
+
+# 2. Poner tu FRED API key en config.py (línea 14)
+# o como variable de entorno:
+export FRED_API_KEY="tu_key_aqui"
+
+# 3. Entrenar y ver el dashboard
+python main.py --investment 10000 --horizon 30
+
+# 4. Live trading con PPO online en un ticker específico
+python main.py --live NVDA

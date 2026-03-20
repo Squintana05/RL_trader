@@ -1,0 +1,44 @@
+# Ultimate Trader — Dependencias
+# Instalar con: pip install -r requirements.txt
+
+# Core numérico
+numpy>=1.24
+pandas>=2.0
+scipy>=1.11
+
+# PyTorch — instalar la versión con CUDA según tu GPU:
+# CPU:  pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# CUDA: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+torch>=2.1
+
+# Datos financieros
+yfinance>=0.2.36
+
+# Indicadores técnicos
+ta>=0.10
+
+# Machine learning
+scikit-learn>=1.3
+xgboost>=2.0
+
+# SHAP (interpretabilidad XGBoost)
+shap>=0.44
+
+# HMM para régimen de mercado
+hmmlearn>=0.3
+
+# Macro FRED
+fredapi>=0.5
+
+# Sentiment FinBERT
+transformers>=4.35
+# Nota: FinBERT descarga ~400MB la primera vez
+
+# HTTP para SEC 13F
+requests>=2.31
+
+# Visualización
+matplotlib>=3.7
+
+# Utilidades
+tqdm>=4.66
