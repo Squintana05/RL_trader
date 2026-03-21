@@ -32,7 +32,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cu121
 
 # 2. Poner tu FRED API key en config.py (línea 14)
 # o como variable de entorno:
-export FRED_API_KEY="tu_key_aqui"
+export FRED_API_KEY="tu_key_aqui" #46fc26c3c33f1b22d67b211eab065d83
 
 # 3. Entrenar y ver el dashboard
 python main.py --investment 10000 --horizon 30
