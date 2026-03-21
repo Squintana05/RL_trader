@@ -43,8 +43,12 @@ pip install torch --index-url https://download.pytorch.org/whl/cu121
 export FRED_API_KEY="tu_key_aqui" #46fc26c3c33f1b22d67b211eab065d83
 
 # 3. Entrenar y ver el dashboard
-python main.py --wandb-project ultimate-trader --run-name "run-01-5tickers"
 python main.py --investment 10000 --horizon 30
+
+python main.py --wandb-project ultimate-trader --run-name "run-01-5tickers"
+
+!python main.py --wandb-project ultimate-trader --run-name "run-01-5tickers" --investment 10000 --horizon 30
+
 
 # Para correr SIN W&B:
 !python main.py --no-wandb
