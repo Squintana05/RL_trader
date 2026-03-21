@@ -17,11 +17,22 @@ Uso:
   python main.py                   → entrena y muestra portafolio
   python main.py --live AAPL       → activa el agente PPO live en AAPL
   python main.py --skip-train      → carga checkpoints existentes
+
+Optimizaciones v2:
+  - tqdm en TODOS los loops (tickers, épocas, batches, análisis)
+  - torch.compile() si PyTorch >= 2.0 (25-40% más rápido en T4)
+  - pin_memory + num_workers=2 en DataLoaders para GPU
+  - torch.cuda.amp (mixed precision) en TFT y TCN
+  - scaler GradScaler para fp16 seguro
+  - @torch.inference_mode() en validación (más rápido que no_grad)
+  - prefetch_factor=2 en DataLoader
+  - cudnn benchmark activado al inicio
 """
 
 import os
 import sys
 import math
+import time
 import argparse
 import warnings
 import numpy as np
@@ -31,7 +42,16 @@ import matplotlib.gridspec as gridspec
 from matplotlib.patches import FancyBboxPatch
 import matplotlib.patches as mpatches
 import torch
+from tqdm import tqdm
+from wandb_tracker import tracker as wb
+
 warnings.filterwarnings("ignore")
+
+# ── Optimizaciones GPU globales ────────────────────────
+if torch.cuda.is_available():
+    torch.backends.cudnn.benchmark = True   # auto-tuning de kernels
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 
 # ── Asegurar que el directorio padre está en el path ──
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -71,35 +91,34 @@ def load_ticker_data(tickers: list[str]) -> tuple[list, list[str] | None]:
     Retorna (ticker_data, feature_cols).
     ticker_data: [(feat_array, labels), ...]
     """
-    # SPY para beta y régimen
     spy_df   = get_spy_daily()
     spy_ret  = spy_df["Close"].pct_change().dropna() if spy_df is not None else None
     spy_reg  = compute_market_regime(spy_df["Close"]) if spy_df is not None else None
 
-    # Macro (cacheado)
     load_macro_data()
 
-    ticker_data = []
+    ticker_data  = []
     feature_cols = None
+    _ticker_log  = []   # para W&B
 
-    print(f"\n{'='*60}")
-    print(f"  Procesando {len(tickers)} tickers...")
-    print(f"{'='*60}")
+    # ── tqdm sobre tickers ────────────────────────────
+    pbar = tqdm(tickers, desc="📥 Cargando tickers", unit="ticker",
+                ncols=90, colour="cyan")
 
-    for ticker in tickers:
+    for ticker in pbar:
+        pbar.set_postfix({"actual": ticker})
         try:
-            print(f"  {ticker}...", end=" ", flush=True)
             df_daily, df_hourly = download_ohlcv_multiscale(ticker)
 
             if df_daily is None or len(df_daily) < WINDOW + 30:
-                print("SKIP (datos insuficientes)")
+                pbar.write(f"  ⚠  {ticker}: SKIP (datos insuficientes)")
                 continue
 
             df_feat, cols = build_all_features(
                 df_daily, df_hourly, spy_ret, spy_reg)
 
             if df_feat is None or cols is None:
-                print("SKIP (features fallaron)")
+                pbar.write(f"  ⚠  {ticker}: SKIP (features fallaron)")
                 continue
 
             feat_arr = to_feature_matrix(df_feat, cols)
@@ -114,13 +133,30 @@ def load_ticker_data(tickers: list[str]) -> tuple[list, list[str] | None]:
                 "H": int(np.sum(labels == 1)),
                 "S": int(np.sum(labels == 0)),
             }
-            print(f"OK  {len(feat_arr)} rows  BUY={dist['B']} HOLD={dist['H']} SELL={dist['S']}")
+            pbar.write(
+                f"  ✓  {ticker}: {len(feat_arr)} rows  "
+                f"BUY={dist['B']} HOLD={dist['H']} SELL={dist['S']}"
+            )
             ticker_data.append((feat_arr, labels))
+            # acumular para W&B
+            _ticker_log.append({
+                "ticker":   ticker,
+                "rows":     len(feat_arr),
+                "buy":      dist["B"],
+                "hold":     dist["H"],
+                "sell":     dist["S"],
+                "buy_pct":  dist["B"] / max(len(labels), 1) * 100,
+                "hold_pct": dist["H"] / max(len(labels), 1) * 100,
+                "sell_pct": dist["S"] / max(len(labels), 1) * 100,
+                "status":   "OK",
+            })
 
         except Exception as e:
-            print(f"SKIP ({e})")
+            pbar.write(f"  ✗  {ticker}: SKIP ({e})")
+            _ticker_log.append({"ticker": ticker, "rows": 0, "status": f"SKIP: {e}"})
 
-    print(f"\n  Total: {len(ticker_data)} tickers procesados")
+    tqdm.write(f"\n  Total: {len(ticker_data)} tickers procesados\n")
+    wb.log_data_summary(_ticker_log)
     return ticker_data, feature_cols
 
 
@@ -136,58 +172,59 @@ def train_full_ensemble(ticker_data: list, feature_cols: list[str]) -> dict:
     num_features = len(feature_cols)
     print(f"\n  Features: {num_features}")
 
-    # Split final train/test con embargo
     X_train, y_train, X_test, y_test = get_final_train_test(ticker_data)
     print(f"  Train: {len(X_train)} | Test: {len(X_test)}")
 
     all_metrics = {}
 
-    # ── TFT ──────────────────────────────────────────────
     print(f"\n{'─'*50}")
     tft_model, tft_metrics = train_tft(X_train, y_train, X_test, y_test, num_features)
     all_metrics.update(tft_metrics)
 
-    # ── TCN ──────────────────────────────────────────────
     print(f"\n{'─'*50}")
     tcn_model, tcn_metrics = train_tcn(X_train, y_train, X_test, y_test, num_features)
     all_metrics.update(tcn_metrics)
 
-    # ── XGBoost ──────────────────────────────────────────
     print(f"\n{'─'*50}")
     xgb_model, xgb_metrics = train_xgboost(
         X_train, y_train, X_test, y_test, feature_names=feature_cols)
     all_metrics.update(xgb_metrics)
 
-    # ── HMM (sobre SPY) ──────────────────────────────────
+    # ── W&B: XGBoost ──────────────────────────────────
+    from data.dataset import MarketDataset
+    from models.xgboost_model import prepare_xgb_features
+    X_te_xgb, _ = prepare_xgb_features(X_test, y_test)
+    wb.log_xgb_metrics(xgb_metrics, xgb_model, X_te_xgb if len(X_te_xgb) > 0 else None)
+
     print(f"\n{'─'*50}")
     print("  [HMM] Entrenando régimen de mercado...")
-    spy_df  = get_spy_daily()
+    spy_df    = get_spy_daily()
     hmm_model = MarketRegimeHMM()
     if spy_df is not None:
         hmm_model.fit(spy_df["Close"])
 
-    # ── Meta-learner ─────────────────────────────────────
     print(f"\n{'─'*50}")
     print("  [Ensemble] Construyendo meta-learner...")
 
     tft_probs, tcn_probs, xgb_probs = collect_oof_predictions(
         tft_model, tcn_model, xgb_model, X_test, y_test)
 
-    # Régimen actual para ponderar el meta-learner
     current_regime = "lateral"
     if spy_df is not None:
         current_regime = hmm_model.get_current_regime(spy_df["Close"])
     reg_weights = get_regime_weights(current_regime)
 
     ensemble = EnsembleMetaLearner()
-    # Extraer labels válidos alineados con los probs
-    from data.dataset import MarketDataset
-    ds_test  = MarketDataset(X_test, y_test, window=WINDOW)
+    ds_test       = MarketDataset(X_test, y_test, window=WINDOW)
     y_val_aligned = np.array([y_test[i] for i in ds_test.indices[:len(tft_probs)]])
 
     ens_metrics = ensemble.fit(
         tft_probs, tcn_probs, xgb_probs, y_val_aligned, reg_weights)
     all_metrics.update(ens_metrics)
+
+    # ── W&B: Ensemble ─────────────────────────────────
+    wb.log_ensemble(all_metrics, current_regime,
+                    tft_probs, tcn_probs, xgb_probs, y_val_aligned)
 
     print(f"\n{'='*60}")
     print(f"  RESUMEN DE ENTRENAMIENTO")
@@ -199,15 +236,15 @@ def train_full_ensemble(ticker_data: list, feature_cols: list[str]) -> dict:
     print(f"  Régimen actual: {current_regime.upper()}")
 
     return {
-        "tft":     tft_model,
-        "tcn":     tcn_model,
-        "xgb":     xgb_model,
-        "hmm":     hmm_model,
+        "tft":      tft_model,
+        "tcn":      tcn_model,
+        "xgb":      xgb_model,
+        "hmm":      hmm_model,
         "ensemble": ensemble,
-        "metrics": all_metrics,
+        "metrics":  all_metrics,
         "feature_cols": feature_cols,
         "num_features": num_features,
-        "regime": current_regime,
+        "regime":   current_regime,
     }
 
 
@@ -216,9 +253,7 @@ def train_full_ensemble(ticker_data: list, feature_cols: list[str]) -> dict:
 # ════════════════════════════════════════════════════════
 
 def predict_ticker(ticker: str, models: dict) -> dict | None:
-    """
-    Genera señal completa para un ticker usando el ensemble.
-    """
+    """Genera señal completa para un ticker usando el ensemble."""
     try:
         spy_df   = get_spy_daily()
         spy_ret  = spy_df["Close"].pct_change().dropna() if spy_df is not None else None
@@ -238,7 +273,6 @@ def predict_ticker(ticker: str, models: dict) -> dict | None:
 
         window_data = feat_arr[-WINDOW:]
 
-        # Probs de cada modelo
         tft_probs = models["tft"].predict_proba(window_data)
         tcn_probs = models["tcn"].predict_proba(window_data)
 
@@ -256,10 +290,8 @@ def predict_ticker(ticker: str, models: dict) -> dict | None:
         else:
             xgb_probs = np.array([1/3, 1/3, 1/3])
 
-        # Régimen actual
         regime = models.get("regime", "lateral")
 
-        # Señal del ensemble
         from datetime import datetime
         result = models["ensemble"].predict(
             tft_probs, tcn_probs, xgb_probs,
@@ -267,25 +299,15 @@ def predict_ticker(ticker: str, models: dict) -> dict | None:
             current_date=datetime.now(),
         )
 
-        # Datos adicionales para riesgo
-        price      = float(df_feat["Close"].iloc[-1])
-        atr_val    = float(df_feat["ATR_14"].iloc[-1]) if "ATR_14" in df_feat.columns else price * 0.02
-        daily_ret  = df_feat["return"].dropna()
+        price     = float(df_feat["Close"].iloc[-1])
+        atr_val   = float(df_feat["ATR_14"].iloc[-1]) if "ATR_14" in df_feat.columns else price * 0.02
+        daily_ret = df_feat["return"].dropna()
 
-        # Monte Carlo
-        mc = run_monte_carlo(daily_ret, horizon=HORIZON_DAYS)
-
-        # Stop-loss ATR
-        stop_info  = compute_atr_stop(price, atr_val, result["signal"])
-
-        # Volatilidad 20d
-        vol20      = float(df_feat["vol_rolling_20"].iloc[-1]) if "vol_rolling_20" in df_feat.columns else 0.0
-
-        # Beta
-        beta       = float(df_feat["beta_60d"].iloc[-1]) if "beta_60d" in df_feat.columns else 1.0
-
-        # Sentiment
-        sentiment  = get_news_sentiment(ticker)
+        mc        = run_monte_carlo(daily_ret, horizon=HORIZON_DAYS)
+        stop_info = compute_atr_stop(price, atr_val, result["signal"])
+        vol20     = float(df_feat["vol_rolling_20"].iloc[-1]) if "vol_rolling_20" in df_feat.columns else 0.0
+        beta      = float(df_feat["beta_60d"].iloc[-1]) if "beta_60d" in df_feat.columns else 1.0
+        sentiment = get_news_sentiment(ticker)
 
         return {
             "ticker":    ticker,
@@ -307,7 +329,6 @@ def predict_ticker(ticker: str, models: dict) -> dict | None:
         }
 
     except Exception as e:
-        print(f"  ERROR {ticker}: {e}")
         return None
 
 
@@ -317,19 +338,24 @@ def predict_ticker(ticker: str, models: dict) -> dict | None:
 
 def analyze_market(models: dict,
                    tickers: list[str] = SP500_TICKERS) -> pd.DataFrame | None:
-    """
-    Analiza todos los tickers y retorna DataFrame ordenado por score.
-    """
-    print("\n  Analizando mercado...")
+    """Analiza todos los tickers y retorna DataFrame ordenado por score."""
     results = []
-    for ticker in tickers:
-        print(f"  {ticker}...", end=" ", flush=True)
+
+    # ── tqdm sobre tickers de análisis ───────────────
+    pbar = tqdm(tickers, desc="🔍 Analizando mercado", unit="ticker",
+                ncols=90, colour="green")
+
+    for ticker in pbar:
+        pbar.set_postfix({"ticker": ticker})
         res = predict_ticker(ticker, models)
         if res is not None:
             results.append(res)
-            print(f"{res['signal']} ({res['score']:+.2f})")
+            pbar.write(
+                f"  {ticker:6s}  {res['signal']:4s}  score={res['score']:+.2f}  "
+                f"conf={res['confidence']:.0%}"
+            )
         else:
-            print("skip")
+            pbar.write(f"  {ticker:6s}  SKIP")
 
     if not results:
         return None
@@ -338,11 +364,9 @@ def analyze_market(models: dict,
     df["volatility"] = pd.to_numeric(df["volatility"], errors="coerce")
     df = df.dropna(subset=["volatility", "score"])
 
-    # Filtrar alta volatilidad extrema
     if len(df) >= 5:
         df = df[df["volatility"] < df["volatility"].quantile(0.90)]
 
-    # Priorizar señales BUY con mayor score
     df = df.sort_values("score", ascending=False)
     return df
 
@@ -353,16 +377,12 @@ def analyze_market(models: dict,
 
 def build_portfolio(top_df: pd.DataFrame, investment: float,
                     horizon_days: int, regime: str) -> tuple[list, float]:
-    """
-    Construye el portafolio final con HRP + Kelly + Monte Carlo.
-    """
+    """Construye el portafolio final con HRP + Kelly + Monte Carlo."""
     tickers = top_df["ticker"].tolist()
 
-    # HRP weights
     print("\n  Calculando pesos HRP...")
     weights = build_hrp_portfolio(tickers, regime=regime, period="1y")
 
-    # Retornos históricos para Kelly y MC
     try:
         import yfinance as yf
         prices_hist = yf.download(tickers, period="1y",
@@ -373,22 +393,23 @@ def build_portfolio(top_df: pd.DataFrame, investment: float,
     except Exception:
         daily_rets = None
 
-    items = []
+    items          = []
     total_expected = 0.0
 
-    for ticker in tickers:
+    # ── tqdm sobre tickers del portafolio ────────────
+    for ticker in tqdm(tickers, desc="💼 Construyendo portafolio",
+                       unit="ticker", ncols=90, colour="yellow"):
         row      = top_df[top_df["ticker"] == ticker].iloc[0]
         weight   = float(weights.get(ticker, 1/len(tickers)))
         prob_buy = float(row.get("prob_buy", 0.5))
 
-        # Kelly sizing (dentro del peso HRP)
-        dr = daily_rets[ticker] if (daily_rets is not None and ticker in daily_rets.columns) else None
+        dr        = daily_rets[ticker] if (daily_rets is not None and ticker in daily_rets.columns) else None
         kelly_amt = compute_position_size(prob_buy, dr, investment * weight)
-        allocated = min(kelly_amt, investment * weight)   # nunca superar peso HRP
+        allocated = min(kelly_amt, investment * weight)
 
-        mc         = row["mc"] if isinstance(row["mc"], dict) else run_monte_carlo(dr)
-        stop_info  = row.get("stop_info", {})
-        exp_value  = allocated * (1 + mc.get("expected_ret", 0) / 100)
+        mc        = row["mc"] if isinstance(row["mc"], dict) else run_monte_carlo(dr)
+        stop_info = row.get("stop_info", {})
+        exp_value = allocated * (1 + mc.get("expected_ret", 0) / 100)
         total_expected += exp_value
 
         items.append({
@@ -566,7 +587,7 @@ def show_dashboard(items: list, total_expected: float, investment: float,
     ax_mc.yaxis.label.set_color(MUTED)
     ax_mc.legend(fontsize=6, facecolor=CARD, edgecolor="#30363d", labelcolor=TEXT)
 
-    # ── Risk matrix: Retorno vs Beta ────────────────────
+    # ── Risk matrix ─────────────────────────────────────
     ax_risk.set_title("Risk matrix: MC Retorno vs Beta", color=TEXT, fontsize=9, pad=6)
     ax_risk.tick_params(colors=MUTED, labelsize=7)
     for item in items[:n_items]:
@@ -587,8 +608,8 @@ def show_dashboard(items: list, total_expected: float, investment: float,
     # ── Sentiment ───────────────────────────────────────
     ax_sent.set_title("Sentiment FinBERT", color=TEXT, fontsize=9, pad=6)
     ax_sent.tick_params(colors=MUTED, labelsize=7)
-    sv   = [it.get("sentiment", 0.0) for it in items[:n_items]]
-    sc2  = [GREEN if s > 0.1 else (RED if s < -0.1 else YELLOW) for s in sv]
+    sv  = [it.get("sentiment", 0.0) for it in items[:n_items]]
+    sc2 = [GREEN if s > 0.1 else (RED if s < -0.1 else YELLOW) for s in sv]
     ax_sent.bar(tl, sv, color=sc2, alpha=0.85, width=0.6)
     ax_sent.axhline(0.1,  color=GREEN, linewidth=0.8, linestyle="--", alpha=0.5)
     ax_sent.axhline(-0.1, color=RED,   linewidth=0.8, linestyle="--", alpha=0.5)
@@ -604,8 +625,8 @@ def show_dashboard(items: list, total_expected: float, investment: float,
                    ha="center", va="center", fontsize=36, fontweight="bold",
                    color=regime_color, transform=ax_regime.transAxes)
     ax_regime.text(0.5, 0.35,
-                   {"bull": "Tendencia alcista — máxima exposición",
-                    "bear": "Tendencia bajista — reducir exposición",
+                   {"bull":    "Tendencia alcista — máxima exposición",
+                    "bear":    "Tendencia bajista — reducir exposición",
                     "lateral": "Mercado lateral — pesos balanceados"}.get(regime, ""),
                    ha="center", va="center", fontsize=9, color=MUTED,
                    transform=ax_regime.transAxes)
@@ -624,81 +645,183 @@ def show_dashboard(items: list, total_expected: float, investment: float,
 
 def main():
     parser = argparse.ArgumentParser(description="Ultimate Trader")
-    parser.add_argument("--skip-train", action="store_true",
+    parser.add_argument("--skip-train",  action="store_true",
                         help="Cargar checkpoints existentes sin reentrenar")
-    parser.add_argument("--live", type=str, default=None,
+    parser.add_argument("--live",        type=str,   default=None,
                         help="Activar agente PPO live en el ticker especificado")
-    parser.add_argument("--investment", type=float, default=INITIAL_BUDGET,
+    parser.add_argument("--investment",  type=float, default=INITIAL_BUDGET,
                         help="Capital a invertir")
-    parser.add_argument("--horizon", type=int, default=HORIZON_DAYS,
+    parser.add_argument("--horizon",     type=int,   default=HORIZON_DAYS,
                         help="Días de horizonte para proyecciones")
+    parser.add_argument("--no-wandb",    action="store_true",
+                        help="Deshabilitar Weights & Biases para este run")
+    parser.add_argument("--wandb-project", type=str, default="ultimate-trader",
+                        help="Nombre del proyecto en W&B (default: ultimate-trader)")
+    parser.add_argument("--run-name",    type=str,   default=None,
+                        help="Nombre del run en W&B (auto si no se especifica)")
     args = parser.parse_args()
+
+    t0 = time.time()
+
+    # ── Info de sistema ────────────────────────────────
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+    gpu_vram = (torch.cuda.get_device_properties(0).total_memory / 1e9
+                if torch.cuda.is_available() else 0)
 
     print(f"\n{'='*60}")
     print(f"  ULTIMATE TRADER")
-    print(f"  Device: {DEVICE} | Investment: ${args.investment:,.0f}")
+    print(f"  Device : {DEVICE}  ({gpu_name})")
+    if torch.cuda.is_available():
+        print(f"  VRAM   : {gpu_vram:.1f} GB")
+    print(f"  Budget : ${args.investment:,.0f}")
     print(f"{'='*60}\n")
 
-    # ── Entrenamiento ─────────────────────────────────────
-    ticker_data, feature_cols = load_ticker_data(TRAINING_TICKERS)
-
-    if not ticker_data:
-        print("ERROR: No se pudo procesar ningún ticker.")
-        return
-
-    models = train_full_ensemble(ticker_data, feature_cols)
-
-    # ── Análisis de mercado ───────────────────────────────
-    df_market = analyze_market(models)
-    if df_market is None or df_market.empty:
-        print("No se pudo analizar el mercado.")
-        return
-
-    top_df = df_market.head(TOP_N_TICKERS)
-    print(f"\n  Top {TOP_N_TICKERS} oportunidades:")
-    print(top_df[["ticker", "signal", "score", "prob_buy", "regime"]].to_string(index=False))
-
-    # ── Portafolio ────────────────────────────────────────
-    items, total_expected = build_portfolio(
-        top_df, args.investment, args.horizon, models["regime"])
-
-    # ── Dashboard ─────────────────────────────────────────
-    show_dashboard(
-        items, total_expected, args.investment,
-        args.horizon, models["metrics"], models["regime"],
+    # ── Inicializar W&B ────────────────────────────────
+    # Importa todos los hiperparámetros del config para registrarlos
+    from config import (
+        TFT_EPOCHS, TFT_BATCH_SIZE, TFT_LR, TFT_D_MODEL, TFT_N_HEADS,
+        TFT_N_LAYERS, TFT_LSTM_LAYERS, TFT_DROPOUT, EARLY_STOP_PATIENCE,
+        TCN_EPOCHS, TCN_BATCH_SIZE, TCN_LR, TCN_CHANNELS, TCN_KERNEL_SIZE,
+        TCN_DROPOUT, XGB_PARAMS, HMM_N_STATES, WINDOW, HORIZON, THRESHOLD,
+        N_FOLDS, EMBARGO_GAP, KELLY_FRACTION, KELLY_MAX_POSITION,
+        MC_SIMULATIONS, VAR_CONFIDENCE, ATR_STOP_MULTIPLIER,
+        CIRCUIT_BREAKER_DD, MAX_CORRELATION, BASE_SIGNAL_THRESHOLD,
+        HIGH_VIX_LEVEL, SEED,
     )
 
-    # ── Live trading (opcional) ───────────────────────────
-    if args.live:
-        print(f"\n  Activando agente PPO live en {args.live}...")
-        from live.ppo_agent import LivePPOAgent, LiveTradingEnv
+    wb_config = {
+        # — Datos —
+        "seed":              SEED,
+        "window":            WINDOW,
+        "horizon":           HORIZON,
+        "threshold":         THRESHOLD,
+        "n_folds":           N_FOLDS,
+        "embargo_gap":       EMBARGO_GAP,
+        "training_tickers":  len(TRAINING_TICKERS),
+        "sp500_tickers":     len(SP500_TICKERS),
+        # — TFT —
+        "tft_epochs":        TFT_EPOCHS,
+        "tft_batch_size":    TFT_BATCH_SIZE,
+        "tft_lr":            TFT_LR,
+        "tft_d_model":       TFT_D_MODEL,
+        "tft_n_heads":       TFT_N_HEADS,
+        "tft_n_layers":      TFT_N_LAYERS,
+        "tft_lstm_layers":   TFT_LSTM_LAYERS,
+        "tft_dropout":       TFT_DROPOUT,
+        "early_stop_patience": EARLY_STOP_PATIENCE,
+        # — TCN —
+        "tcn_epochs":        TCN_EPOCHS,
+        "tcn_batch_size":    TCN_BATCH_SIZE,
+        "tcn_lr":            TCN_LR,
+        "tcn_channels":      str(TCN_CHANNELS),
+        "tcn_kernel_size":   TCN_KERNEL_SIZE,
+        "tcn_dropout":       TCN_DROPOUT,
+        # — XGBoost —
+        **{f"xgb_{k}": v for k, v in XGB_PARAMS.items()
+           if not isinstance(v, bool)},
+        # — HMM —
+        "hmm_n_states":      HMM_N_STATES,
+        # — Riesgo —
+        "kelly_fraction":    KELLY_FRACTION,
+        "kelly_max_pos":     KELLY_MAX_POSITION,
+        "mc_simulations":    MC_SIMULATIONS,
+        "var_confidence":    VAR_CONFIDENCE,
+        "atr_stop_mult":     ATR_STOP_MULTIPLIER,
+        "circuit_breaker_dd": CIRCUIT_BREAKER_DD,
+        "max_correlation":   MAX_CORRELATION,
+        "signal_threshold":  BASE_SIGNAL_THRESHOLD,
+        "high_vix_level":    HIGH_VIX_LEVEL,
+        # — Portafolio —
+        "investment":        args.investment,
+        "horizon_days":      args.horizon,
+        # — Hardware —
+        "device":            str(DEVICE),
+        "gpu":               gpu_name,
+        "gpu_vram_gb":       round(gpu_vram, 1),
+        "amp_enabled":       torch.cuda.is_available(),
+    }
 
-        spy_df   = get_spy_daily()
-        spy_ret  = spy_df["Close"].pct_change().dropna() if spy_df is not None else None
-        spy_reg  = compute_market_regime(spy_df["Close"]) if spy_df is not None else None
+    wb.init(
+        config   = wb_config,
+        project  = args.wandb_project,
+        run_name = args.run_name,
+        enabled  = not args.no_wandb,
+    )
 
-        df_d, df_h = download_ohlcv_multiscale(args.live)
-        df_f, cols = build_all_features(df_d, df_h, spy_ret, spy_reg)
-        feat_arr   = to_feature_matrix(df_f, cols)
-        obs_dim    = feat_arr.shape[1] + 5   # +5 para variables de estado del env
+    try:
+        # ── Entrenamiento ──────────────────────────────
+        ticker_data, feature_cols = load_ticker_data(TRAINING_TICKERS)
 
-        agent = LivePPOAgent(obs_dim=obs_dim)
-        env   = LiveTradingEnv(feat_arr)
-        obs   = env.reset()
+        if not ticker_data:
+            print("ERROR: No se pudo procesar ningún ticker.")
+            wb.finish()
+            return
 
-        print(f"  PPO online iniciado. Ctrl+C para parar.")
-        try:
-            while True:
-                action, value = agent.act(obs)
-                obs, reward, done, info = env.step(action)
-                agent.observe(reward, done)
+        models = train_full_ensemble(ticker_data, feature_cols)
 
-                if done:
-                    print(f"\n  Simulación terminada. PV final: ${info.get('pv', 0):,.2f}")
-                    break
-        except KeyboardInterrupt:
-            print("\n  Agente detenido.")
-            agent.save(os.path.join(CHECKPOINT_DIR, "ppo_live.pt"))
+        # ── Análisis de mercado ────────────────────────
+        df_market = analyze_market(models)
+        if df_market is None or df_market.empty:
+            print("No se pudo analizar el mercado.")
+            wb.finish()
+            return
+
+        top_df = df_market.head(TOP_N_TICKERS)
+        print(f"\n  Top {TOP_N_TICKERS} oportunidades:")
+        print(top_df[["ticker", "signal", "score", "prob_buy", "regime"]].to_string(index=False))
+
+        # ── Portafolio ─────────────────────────────────
+        items, total_expected = build_portfolio(
+            top_df, args.investment, args.horizon, models["regime"])
+
+        elapsed = time.time() - t0
+        print(f"\n  ⏱  Tiempo total: {elapsed/60:.1f} min ({elapsed:.0f} s)")
+
+        # ── W&B: portafolio final ──────────────────────
+        wb.log_portfolio(items, total_expected, args.investment,
+                         models["regime"], models["metrics"])
+
+        # ── Dashboard local ────────────────────────────
+        show_dashboard(
+            items, total_expected, args.investment,
+            args.horizon, models["metrics"], models["regime"],
+        )
+
+        # ── Live trading (opcional) ────────────────────
+        if args.live:
+            print(f"\n  Activando agente PPO live en {args.live}...")
+            from live.ppo_agent import LivePPOAgent, LiveTradingEnv
+
+            spy_df   = get_spy_daily()
+            spy_ret  = spy_df["Close"].pct_change().dropna() if spy_df is not None else None
+            spy_reg  = compute_market_regime(spy_df["Close"]) if spy_df is not None else None
+
+            df_d, df_h = download_ohlcv_multiscale(args.live)
+            df_f, cols = build_all_features(df_d, df_h, spy_ret, spy_reg)
+            feat_arr   = to_feature_matrix(df_f, cols)
+            obs_dim    = feat_arr.shape[1] + 5
+
+            agent = LivePPOAgent(obs_dim=obs_dim)
+            env   = LiveTradingEnv(feat_arr)
+            obs   = env.reset()
+
+            print(f"  PPO online iniciado. Ctrl+C para parar.")
+            try:
+                while True:
+                    action, value = agent.act(obs)
+                    obs, reward, done, info = env.step(action)
+                    agent.observe(reward, done)
+
+                    if done:
+                        print(f"\n  Simulación terminada. PV final: ${info.get('pv', 0):,.2f}")
+                        break
+            except KeyboardInterrupt:
+                print("\n  Agente detenido.")
+                agent.save(os.path.join(CHECKPOINT_DIR, "ppo_live.pt"))
+
+    finally:
+        # ── Siempre cerrar W&B, incluso si hay excepción ──
+        wb.finish()
 
 
 if __name__ == "__main__":

@@ -23,9 +23,16 @@ trader_ultimate/
 │   ├── __init__.py
 │   └── ppo_agent.py          # PPO online para timing y sizing live
 └── main.py                   # Entry point: train → signal → portfolio → dashboard
+│    
+└── wandb_tracker.py  
 
 # 1. Instalar dependencias
 pip install -r requirements.txt
+pip install wandb tqdm -q
+
+# Login (solo la primera vez)
+import wandb
+wandb.login()
 
 # Instalar PyTorch con CUDA (ajusta la versión cu121 a tu CUDA):
 pip install torch --index-url https://download.pytorch.org/whl/cu121
@@ -35,7 +42,11 @@ pip install torch --index-url https://download.pytorch.org/whl/cu121
 export FRED_API_KEY="tu_key_aqui" #46fc26c3c33f1b22d67b211eab065d83
 
 # 3. Entrenar y ver el dashboard
+python main.py --wandb-project ultimate-trader --run-name "run-01-5tickers"
 python main.py --investment 10000 --horizon 30
+
+# Para correr SIN W&B:
+!python main.py --no-wandb
 
 # 4. Live trading con PPO online en un ticker específico
 python main.py --live NVDA
