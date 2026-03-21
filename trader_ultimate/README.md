@@ -33,6 +33,7 @@ pip install wandb tqdm -q
 # Login (solo la primera vez)
 import wandb
 wandb.login()
+<!-- API KEY: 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 -->
 
 # Instalar PyTorch con CUDA (ajusta la versión cu121 a tu CUDA):
 pip install torch --index-url https://download.pytorch.org/whl/cu121
