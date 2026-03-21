@@ -11,7 +11,7 @@ import torch
 # ─────────────────────────────────────────────────────────
 # API KEYS — pon las tuyas aquí o en variables de entorno
 # ─────────────────────────────────────────────────────────
-FRED_API_KEY = os.getenv("FRED_API_KEY", "TU_API_KEY_AQUI")
+FRED_API_KEY = os.getenv("FRED_API_KEY", "46fc26c3c33f1b22d67b211eab065d83")
 # Consigue tu key gratis en: https://fred.stlouisfed.org/docs/api/api_key.html
 
 # ─────────────────────────────────────────────────────────
@@ -55,28 +55,28 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # Tickers para el análisis de portafolio final
 SP500_TICKERS = [
     "AAPL", "MSFT", "NVDA", "META", "GOOG", "TSLA", "AMD",
-    "AVGO", "NFLX", "INTC", "CRM",  "ADBE", "PYPL", "CSCO", "ORCL",
-    "QCOM", "TXN",  "AMAT", "MU",   "SHOP", "UBER", "ABNB",
+    # "AVGO", "NFLX", "INTC", "CRM",  "ADBE", "PYPL", "CSCO", "ORCL",
+    # "QCOM", "TXN",  "AMAT", "MU",   "SHOP", "UBER", "ABNB",
 ]
 
 # Tickers para entrenamiento — máxima diversidad sectorial
 TRAINING_TICKERS = [
     # Mercado general
-    "SPY", "QQQ", "IWM", "DIA",
+    "SPY", "QQQ", #"IWM", "DIA",
     # Tech mega-cap
-    "AAPL", "MSFT", "NVDA", "GOOG", "META", "TSLA", "AMD", "AVGO",
+    "AAPL", "MSFT", "NVDA", #"GOOG", "META", "TSLA", "AMD", "AVGO",
     # Financiero
-    "JPM", "BAC", "GS", "WFC",
+    "JPM", #"BAC", "GS", "WFC",
     # Salud
-    "JNJ", "UNH", "PFE", "ABBV",
+    "JNJ", #"UNH", "PFE", "ABBV",
     # Energía
-    "XOM", "CVX",
+    "XOM", #"CVX",
     # Consumo defensivo
-    "KO", "PEP", "WMT", "PG",
+    "KO", #"PEP", "WMT", "PG",
     # Industrial
-    "CAT", "HON",
+    "CAT", #"HON",
     # Commodities ETF
-    "GLD", "SLV",
+    "GLD", #"SLV",
 ]
 
 # Fondos institucionales SEC 13F a trackear
